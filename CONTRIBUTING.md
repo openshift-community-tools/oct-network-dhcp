@@ -13,7 +13,7 @@ Requirements: Node.js 20 and Corepack (it provides the Yarn version pinned in
 ```bash
 corepack enable
 yarn install
-yarn verify    # type check, translation keys, repository rules, production build
+yarn verify    # type check, translation keys, repository rules, unit tests, production build
 ```
 
 The same checks run in GitHub Actions on every pull request. A pull request
@@ -69,8 +69,9 @@ you changed). A maintainer tests it before the release.
 - **No environment-specific values:** no hostnames, IPs, VLAN IDs, NIC names,
   StorageClasses, cluster URLs or tokens in code or docs. Read live cluster state
   and let the user choose.
-- Every DHCP server the tool creates must be fully removed on delete (Deployment, ConfigMap, ServiceAccount, SCC binding). A leftover `anyuid` binding grants that SCC to whoever recreates the ServiceAccount.
-- Never grant more than the per-server `anyuid` binding; no cluster-wide permissions.
+- Every DHCP server the tool creates must be fully removed on delete (Deployment, ConfigMap, ServiceAccount, RoleBinding). A leftover binding grants the `oct-dhcp-netraw` SCC to whoever recreates the ServiceAccount.
+- Never grant more than the per-server RoleBinding to `oct-dhcp-netraw-use`; no cluster-wide bindings.
+- Validate every value that goes into `dnsmasq.conf` or an object name (`src/utils/validation.ts`) and add a unit test (`yarn test`).
 - **Wording:** this is a community project; do not describe it as official Red Hat software.
 - [AGENTS.md](AGENTS.md) describes the design in detail. It is also the guide
   for AI coding assistants, which are welcome; please review what they produce.
