@@ -1,8 +1,3 @@
-import {
-  K8sResourceCommon,
-  k8sCreate,
-  k8sPatch,
-} from '@openshift-console/dynamic-plugin-sdk';
 import { useTranslation } from 'react-i18next';
 import {
   ActionGroup,
@@ -38,9 +33,9 @@ import {
 } from '@patternfly/react-core';
 import React, { FC, useCallback, useEffect, useMemo, useState } from 'react';
 
-import { ConfigMapModel, DeploymentModel, ServiceAccountModel, RoleBindingModel, ClusterRoleModel, SecurityContextConstraintsModel } from '../utils/k8s-resources';
 import {
   DhcpServerConfig,
+  DhcpServerInventoryItem,
   NetworkAttachmentDefinitionKind,
   NamespaceKind,
   buildDhcpConfigMap,
@@ -57,6 +52,8 @@ import {
   suggestPool,
   suggestServerName,
 } from '../utils/dhcp-server';
+import { DhcpActionError, createDhcpServer } from '../utils/dhcp-actions';
+import { Msg, dhcpSettingsWarnings, hasErrors, validateDhcpSettings, validateServerName } from '../utils/validation';
 import { toYaml } from '../utils/yaml';
 import dashboardLogger from '../utils/logger';
 
@@ -65,9 +62,10 @@ const LOG_ACTION = 'NETWORK_DHCP_CREATE';
 type CreateDhcpTabProps = {
   nads: NetworkAttachmentDefinitionKind[];
   namespaces: NamespaceKind[];
+  inventory: DhcpServerInventoryItem[];
 };
 
-const CreateDhcpTab: FC<CreateDhcpTabProps> = ({ nads, namespaces }) => {
+const CreateDhcpTab: FC<CreateDhcpTabProps> = ({ nads, namespaces, inventory }) => {
   const { t } = useTranslation('plugin__oct-network-dhcp');
 
   /* ---- form state ---- */
@@ -84,7 +82,9 @@ const CreateDhcpTab: FC<CreateDhcpTabProps> = ({ nads, namespaces }) => {
   const [poolEnd, setPoolEnd] = useState('');
   const [leaseTime, setLeaseTime] = useState('12h');
   const [gateway, setGateway] = useState('');
-  const [dnsServers, setDnsServers] = useState('8.8.8.8, 8.8.4.4');
+  // No default: public resolvers fail on disconnected clusters, and the gateway is
+  // not necessarily a resolver. Empty sends no DNS option.
+  const [dnsServers, setDnsServers] = useState('');
   const [serverName, setServerName] = useState('');
   const [nameManual, setNameManual] = useState(false);
 
@@ -139,7 +139,7 @@ const CreateDhcpTab: FC<CreateDhcpTabProps> = ({ nads, namespaces }) => {
       const pool = suggestPool(serverIp, netmask);
       setPoolStart(pool.start);
       setPoolEnd(pool.end);
-      setGateway(suggestGateway(serverIp));
+      setGateway(suggestGateway(serverIp, netmask));
     }
   }, [serverIp, cidrPrefix]);
 
@@ -157,14 +157,35 @@ const CreateDhcpTab: FC<CreateDhcpTabProps> = ({ nads, namespaces }) => {
   }, [targetNamespace, selectedNadObj]);
 
   /* ---- validation ---- */
-  const canCreate = useMemo(() => {
-    if (!selectedNad) return false;
-    if (!targetNamespace) return false;
-    if (!serverIp) return false;
-    if (!serverName.trim()) return false;
-    if (!poolStart || !poolEnd) return false;
-    return true;
-  }, [selectedNad, targetNamespace, serverIp, serverName, poolStart, poolEnd]);
+  const [errors, warnings] = useMemo(() => {
+    const settings = { serverIp, prefix: cidrPrefix, poolStart, poolEnd, gateway, dnsServers, leaseTime };
+    const e = validateDhcpSettings(settings);
+    return [e, dhcpSettingsWarnings(settings, e)];
+  }, [serverIp, cidrPrefix, poolStart, poolEnd, gateway, dnsServers, leaseTime]);
+  // Incomplete servers (only a ConfigMap left) can be completed by creating the same name.
+  const nameError = useMemo(
+    () =>
+      validateServerName(
+        serverName,
+        inventory.filter((s) => s.namespace === targetNamespace && !s.incomplete).map((s) => s.name),
+      ),
+    [serverName, inventory, targetNamespace],
+  );
+  const canCreate = Boolean(selectedNad && targetNamespace) && !hasErrors(errors) && !nameError;
+
+  /** Inline error (or warning) for a field; empty required fields only disable Create. */
+  const fieldError = (value: string, msg: Msg | undefined, warning?: Msg) => {
+    const shown = value ? msg || warning : undefined;
+    return shown ? (
+      <FormHelperText>
+        <HelperText>
+          <HelperTextItem variant={msg ? 'error' : 'warning'}>{t(shown.key, shown.values)}</HelperTextItem>
+        </HelperText>
+      </FormHelperText>
+    ) : null;
+  };
+  const validated = (value: string, msg: Msg | undefined, warning?: Msg) =>
+    !value ? 'default' : msg ? 'error' : warning ? 'warning' : 'default';
 
   /* ---- build config ---- */
   const buildConfig = useCallback((): DhcpServerConfig => {
@@ -233,107 +254,13 @@ const CreateDhcpTab: FC<CreateDhcpTabProps> = ({ nads, namespaces }) => {
     setCreateSuccess(null);
 
     try {
-      const config = buildConfig();
-      const cmData = buildDhcpConfigMap({
+      await createDhcpServer({
         name: serverName.trim(),
         namespace: targetNamespace,
         nadName: selectedNadObj.metadata.name,
         nadNamespace: selectedNadObj.metadata.namespace,
-        config,
-      });
-      const depData = buildDhcpDeployment({
-        name: serverName.trim(),
-        namespace: targetNamespace,
-        nadName: selectedNadObj.metadata.name,
-        nadNamespace: selectedNadObj.metadata.namespace,
-        serverIp,
-        netmask: cidrToNetmask(cidrPrefix),
-        configMapName: serverName.trim(),
-      });
-
-      const saData = buildDhcpServiceAccount({
-        name: serverName.trim(),
-        namespace: targetNamespace,
-      });
-      const crbData = buildDhcpSccRoleBinding({
-        name: serverName.trim(),
-        namespace: targetNamespace,
-      });
-
-      const sccData = buildDhcpScc();
-      const clusterRoleData = buildDhcpSccClusterRole();
-      try {
-        dashboardLogger.info(LOG_ACTION, 'Ensuring SCC oct-dhcp-netraw exists');
-        await k8sCreate({
-          model: SecurityContextConstraintsModel,
-          data: sccData as unknown as K8sResourceCommon,
-        });
-      } catch (sccErr: unknown) {
-        if (!(sccErr as { code?: number })?.code || (sccErr as { code: number }).code !== 409) throw sccErr;
-        // An SCC left by an earlier release: bring it to the current, narrower
-        // definition (no privilege escalation, root only, no PVC volumes).
-        const want = sccData as Record<string, unknown>;
-        await k8sPatch({
-          model: SecurityContextConstraintsModel,
-          resource: { apiVersion: 'security.openshift.io/v1', kind: 'SecurityContextConstraints', metadata: { name: (want.metadata as { name: string }).name } },
-          data: [
-            { op: 'replace', path: '/allowPrivilegeEscalation', value: want.allowPrivilegeEscalation },
-            { op: 'replace', path: '/runAsUser', value: want.runAsUser },
-            { op: 'replace', path: '/volumes', value: want.volumes },
-            { op: 'add', path: '/seccompProfiles', value: want.seccompProfiles },
-            { op: 'replace', path: '/allowedCapabilities', value: want.allowedCapabilities },
-            { op: 'add', path: '/metadata/labels', value: (want.metadata as { labels: Record<string, string> }).labels },
-          ],
-        });
-      }
-
-      try {
-        dashboardLogger.info(LOG_ACTION, 'Ensuring ClusterRole oct-dhcp-netraw-use exists');
-        await k8sCreate({
-          model: ClusterRoleModel,
-          data: clusterRoleData as unknown as K8sResourceCommon,
-        });
-      } catch (crErr: unknown) {
-        if (!(crErr as { code?: number })?.code || (crErr as { code: number }).code !== 409) throw crErr;
-      }
-
-      // The per-server ServiceAccount and ClusterRoleBinding are identical for a
-      // given name: keep one left over from an earlier server (409) instead of
-      // failing. Releases up to 1.0.5 did not delete the ServiceAccount.
-      dashboardLogger.info(LOG_ACTION, 'Ensuring ServiceAccount', `${targetNamespace}/${serverName.trim()}`);
-      try {
-        await k8sCreate({
-          model: ServiceAccountModel,
-          data: saData as unknown as K8sResourceCommon,
-          ns: targetNamespace,
-        });
-      } catch (saErr: unknown) {
-        if ((saErr as { code?: number })?.code !== 409) throw saErr;
-      }
-
-      dashboardLogger.info(LOG_ACTION, 'Ensuring RoleBinding for DHCP SCC', serverName.trim());
-      try {
-        await k8sCreate({
-          model: RoleBindingModel,
-          data: crbData as unknown as K8sResourceCommon,
-          ns: targetNamespace,
-        });
-      } catch (crbErr: unknown) {
-        if ((crbErr as { code?: number })?.code !== 409) throw crbErr;
-      }
-
-      dashboardLogger.info(LOG_ACTION, 'Creating ConfigMap', `${targetNamespace}/${serverName.trim()}`);
-      await k8sCreate({
-        model: ConfigMapModel,
-        data: cmData as unknown as K8sResourceCommon,
-        ns: targetNamespace,
-      });
-
-      dashboardLogger.info(LOG_ACTION, 'Creating Deployment', `${targetNamespace}/${serverName.trim()}`);
-      await k8sCreate({
-        model: DeploymentModel,
-        data: depData as unknown as K8sResourceCommon,
-        ns: targetNamespace,
+        config: buildConfig(),
+        prefix: cidrPrefix,
       });
 
       dashboardLogger.info(LOG_ACTION, 'Create succeeded', serverName.trim());
@@ -344,13 +271,13 @@ const CreateDhcpTab: FC<CreateDhcpTabProps> = ({ nads, namespaces }) => {
         }),
       );
     } catch (err) {
-      const msg = getK8sErrorMessage(err);
+      const msg = err instanceof DhcpActionError ? t(err.msg.key, err.msg.values) : getK8sErrorMessage(err);
       dashboardLogger.error(LOG_ACTION, 'Create failed', msg);
       setCreateError(msg);
     } finally {
       setCreating(false);
     }
-  }, [canCreate, selectedNadObj, buildConfig, serverName, targetNamespace, serverIp, cidrPrefix, t]);
+  }, [canCreate, selectedNadObj, buildConfig, serverName, targetNamespace, cidrPrefix, t]);
 
   /* ---- create another ---- */
   const handleCreateAnother = useCallback(() => {
@@ -521,24 +448,28 @@ const CreateDhcpTab: FC<CreateDhcpTabProps> = ({ nads, namespaces }) => {
                   <TextInput
                     id="netdhcp-server-ip"
                     value={serverIp}
-                    onChange={(_e, value) => setServerIp(value)}
-                    placeholder="10.211.0.1"
+                    onChange={(_e, value) => setServerIp(value.trim())}
+                    placeholder="192.0.2.2"
+                    validated={validated(serverIp, errors.serverIp)}
                   />
+                  {fieldError(serverIp, errors.serverIp)}
                 </FormGroup>
                 <FormGroup label={t('CIDR Prefix')} fieldId="netdhcp-cidr">
                   <NumberInput
                     id="netdhcp-cidr"
                     value={cidrPrefix}
                     min={1}
-                    max={32}
+                    max={30}
                     onChange={(e) => {
                       const val = parseInt((e.target as HTMLInputElement).value, 10);
                       setCidrPrefix(isNaN(val) ? 24 : val);
                     }}
                     onMinus={() => setCidrPrefix(Math.max(1, cidrPrefix - 1))}
-                    onPlus={() => setCidrPrefix(Math.min(32, cidrPrefix + 1))}
+                    onPlus={() => setCidrPrefix(Math.min(30, cidrPrefix + 1))}
                     widthChars={4}
+                    validated={errors.prefix ? 'error' : 'default'}
                   />
+                  {fieldError(String(cidrPrefix), errors.prefix)}
                 </FormGroup>
               </div>
               <FormHelperText>
@@ -566,25 +497,31 @@ const CreateDhcpTab: FC<CreateDhcpTabProps> = ({ nads, namespaces }) => {
                   <TextInput
                     id="netdhcp-pool-start"
                     value={poolStart}
-                    onChange={(_e, value) => setPoolStart(value)}
-                    placeholder="10.211.0.10"
+                    onChange={(_e, value) => setPoolStart(value.trim())}
+                    placeholder="192.0.2.10"
+                    validated={validated(poolStart, errors.poolStart, warnings.poolStart)}
                   />
+                  {fieldError(poolStart, errors.poolStart, warnings.poolStart)}
                 </FormGroup>
                 <FormGroup label={t('Pool End')} fieldId="netdhcp-pool-end" isRequired>
                   <TextInput
                     id="netdhcp-pool-end"
                     value={poolEnd}
-                    onChange={(_e, value) => setPoolEnd(value)}
-                    placeholder="10.211.0.254"
+                    onChange={(_e, value) => setPoolEnd(value.trim())}
+                    placeholder="192.0.2.254"
+                    validated={validated(poolEnd, errors.poolEnd)}
                   />
+                  {fieldError(poolEnd, errors.poolEnd)}
                 </FormGroup>
                 <FormGroup label={t('Lease Time')} fieldId="netdhcp-lease">
                   <TextInput
                     id="netdhcp-lease"
                     value={leaseTime}
-                    onChange={(_e, value) => setLeaseTime(value)}
+                    onChange={(_e, value) => setLeaseTime(value.trim())}
                     placeholder="12h"
+                    validated={validated(leaseTime, errors.leaseTime)}
                   />
+                  {fieldError(leaseTime, errors.leaseTime)}
                 </FormGroup>
               </div>
               <FormHelperText>
@@ -611,9 +548,11 @@ const CreateDhcpTab: FC<CreateDhcpTabProps> = ({ nads, namespaces }) => {
                 <TextInput
                   id="netdhcp-gateway"
                   value={gateway}
-                  onChange={(_e, value) => setGateway(value)}
-                  placeholder="10.211.0.1"
+                  onChange={(_e, value) => setGateway(value.trim())}
+                  placeholder="192.0.2.1"
+                  validated={validated(gateway, errors.gateway, warnings.gateway)}
                 />
+                {fieldError(gateway, errors.gateway, warnings.gateway)}
                 <FormHelperText>
                   <HelperText>
                     <HelperTextItem>{t('Default gateway for DHCP clients.')}</HelperTextItem>
@@ -625,11 +564,13 @@ const CreateDhcpTab: FC<CreateDhcpTabProps> = ({ nads, namespaces }) => {
                   id="netdhcp-dns"
                   value={dnsServers}
                   onChange={(_e, value) => setDnsServers(value)}
-                  placeholder="8.8.8.8, 8.8.4.4"
+                  placeholder="192.0.2.53"
+                  validated={validated(dnsServers, errors.dnsServers)}
                 />
+                {fieldError(dnsServers, errors.dnsServers)}
                 <FormHelperText>
                   <HelperText>
-                    <HelperTextItem>{t('Comma-separated DNS server IPs.')}</HelperTextItem>
+                    <HelperTextItem>{t('Optional. Comma-separated DNS server IPs handed to clients. Leave empty to send no DNS servers.')}</HelperTextItem>
                   </HelperText>
                 </FormHelperText>
               </FormGroup>
@@ -654,7 +595,9 @@ const CreateDhcpTab: FC<CreateDhcpTabProps> = ({ nads, namespaces }) => {
                     setServerName(value);
                     setNameManual(true);
                   }}
+                  validated={validated(serverName, nameError)}
                 />
+                {fieldError(serverName, nameError)}
                 <FormHelperText>
                   <HelperText>
                     <HelperTextItem>
@@ -730,7 +673,7 @@ const CreateDhcpTab: FC<CreateDhcpTabProps> = ({ nads, namespaces }) => {
                   isInline
                   title={t('Security capabilities')}
                 >
-                  {t('The DHCP server requires NET_RAW, NET_BIND_SERVICE, and NET_ADMIN capabilities. A dedicated SCC (oct-dhcp-netraw) will be created cluster-wide and bound to the server\'s ServiceAccount. The per-server ClusterRoleBinding is automatically cleaned up when the server is deleted.')}
+                  {t('The DHCP server requires NET_RAW, NET_BIND_SERVICE, and NET_ADMIN capabilities. A dedicated SCC (oct-dhcp-netraw) will be created cluster-wide and granted to the server\'s ServiceAccount by a RoleBinding in the target namespace, which is removed when the server is deleted. Anyone who can create pods in that namespace can run them with this ServiceAccount: prefer a namespace used only for DHCP servers.')}
                 </Alert>
               </StackItem>
 

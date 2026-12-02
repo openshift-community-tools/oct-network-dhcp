@@ -1,7 +1,5 @@
 import {
   K8sResourceCommon,
-  k8sDelete,
-  k8sListItems,
   k8sPatch,
   k8sUpdate,
 } from '@openshift-console/dynamic-plugin-sdk';
@@ -17,6 +15,9 @@ import {
   EmptyStateBody,
   Form,
   FormGroup,
+  FormHelperText,
+  HelperText,
+  HelperTextItem,
   Modal,
   ModalBody,
   ModalFooter,
@@ -30,21 +31,22 @@ import { Table, Thead, Tr, Th, Tbody, Td } from '@patternfly/react-table';
 import { NetworkIcon, TrashIcon } from '@patternfly/react-icons';
 import React, { FC, useCallback, useMemo, useState } from 'react';
 
-import { ConfigMapModel, DeploymentModel, ClusterRoleBindingModel, ClusterRoleModel, RoleBindingModel, SecurityContextConstraintsModel, ServiceAccountModel } from '../utils/k8s-resources';
+import { ConfigMapModel, DeploymentModel } from '../utils/k8s-resources';
 import {
   DhcpReservation,
   DhcpServerConfig,
   DhcpServerInventoryItem,
   VirtualMachineInstanceKind,
-  dhcpClusterRoleBindingName,
-  dhcpRoleBindingName,
-  DHCP_SCC,
-  DHCP_SCC_CLUSTERROLE,
-  dhcpServiceAccountName,
   discoverVmsOnNad,
+  findServer,
   generateDnsmasqConf,
   getK8sErrorMessage,
+  isIpv4,
+  netmaskToCidr,
+  serverKey,
 } from '../utils/dhcp-server';
+import { deleteDhcpServer } from '../utils/dhcp-actions';
+import { Msg, dhcpSettingsWarnings, hasErrors, validateDhcpSettings, validateReservations } from '../utils/validation';
 import dashboardLogger from '../utils/logger';
 
 const LOG_ACTION = 'NETWORK_DHCP_MANAGE';
@@ -53,11 +55,16 @@ type ManageDhcpTabProps = {
   inventory: DhcpServerInventoryItem[];
   vmis: VirtualMachineInstanceKind[];
   rawConfigMaps: K8sResourceCommon[];
+  /** Errors of the Deployment, ConfigMap and Pod watches (undefined when they loaded). */
+  depError?: unknown;
+  cmError?: unknown;
+  podError?: unknown;
 };
 
-const ManageDhcpTab: FC<ManageDhcpTabProps> = ({ inventory, vmis, rawConfigMaps }) => {
+const ManageDhcpTab: FC<ManageDhcpTabProps> = ({ inventory, vmis, rawConfigMaps, depError, cmError, podError }) => {
   const { t } = useTranslation('plugin__oct-network-dhcp');
 
+  /** serverKey() of the selected server: names repeat across namespaces. */
   const [selectedServer, setSelectedServer] = useState<string | null>(null);
   const [editPoolStart, setEditPoolStart] = useState('');
   const [editPoolEnd, setEditPoolEnd] = useState('');
@@ -80,15 +87,11 @@ const ManageDhcpTab: FC<ManageDhcpTabProps> = ({ inventory, vmis, rawConfigMaps 
   const [manualIp, setManualIp] = useState('');
   const [manualHostname, setManualHostname] = useState('');
 
-  const selected = useMemo(
-    () => inventory.find((s) => s.name === selectedServer && s.namespace === selectedServer?.split('/')[0]) ||
-          inventory.find((s) => s.name === selectedServer),
-    [inventory, selectedServer],
-  );
+  const selected = useMemo(() => findServer(inventory, selectedServer), [inventory, selectedServer]);
 
   const selectServer = useCallback(
     (item: DhcpServerInventoryItem) => {
-      setSelectedServer(item.name);
+      setSelectedServer(serverKey(item));
       setSaveError(null);
       setSaveSuccess(null);
       if (item.config) {
@@ -108,9 +111,54 @@ const ManageDhcpTab: FC<ManageDhcpTabProps> = ({ inventory, vmis, rawConfigMaps 
     return discoverVmsOnNad(vmis, selected.nadName, selected.nadNamespace);
   }, [selected, vmis]);
 
+  /* ---- validation (the server IP and prefix are fixed; they come from the server) ---- */
+  const serverIp = selected?.config?.serverIp || '';
+  const prefix = selected?.config ? netmaskToCidr(selected.config.netmask) : 24;
+  const [settingsErrors, settingsWarnings] = useMemo(() => {
+    const settings = { serverIp, prefix, poolStart: editPoolStart, poolEnd: editPoolEnd, gateway: editGateway, dnsServers: editDns, leaseTime: editLeaseTime };
+    const e = validateDhcpSettings(settings, false);
+    return [e, dhcpSettingsWarnings(settings, e)];
+  }, [serverIp, prefix, editPoolStart, editPoolEnd, editGateway, editDns, editLeaseTime]);
+  const reservationErrors = useMemo(
+    () => validateReservations(editReservations, { serverIp, prefix, gateway: editGateway }),
+    [editReservations, serverIp, prefix, editGateway],
+  );
+  // Without the Deployment list the page cannot tell a running server from a
+  // leftover: no Save or Delete until it can.
+  const listUnavailable = Boolean(depError);
+  const canSave = !listUnavailable && Boolean(selected && !selected.incomplete) && !hasErrors(settingsErrors) && !hasErrors(reservationErrors);
+  const manualErrors = useMemo(
+    () =>
+      validateReservations([...editReservations, { mac: manualMac, ip: manualIp, hostname: manualHostname }], {
+        serverIp,
+        prefix,
+        gateway: editGateway,
+      })[editReservations.length],
+    [editReservations, manualMac, manualIp, manualHostname, serverIp, prefix, editGateway],
+  );
+
+  const errorText = (msg: Msg | undefined, variant: 'error' | 'warning' = 'error') =>
+    msg ? (
+      <HelperText>
+        <HelperTextItem variant={variant}>{t(msg.key, msg.values)}</HelperTextItem>
+      </HelperText>
+    ) : null;
+  /** An error blocks Save; a warning (shown when there is no error) does not. */
+  const fieldError = (msg: Msg | undefined, warning?: Msg) =>
+    msg || warning ? <FormHelperText>{msg ? errorText(msg) : errorText(warning, 'warning')}</FormHelperText> : null;
+  const validated = (msg: Msg | undefined, warning?: Msg) => (msg ? 'error' : warning ? 'warning' : 'default');
+  const closeManual = () => {
+    setAddManualOpen(false);
+    setManualMac('');
+    setManualIp('');
+    setManualHostname('');
+  };
+  /** In the manual form, an empty field only disables Add. */
+  const manualError = (value: string, msg: Msg | undefined) => (value ? fieldError(msg) : null);
+
   /* ---- save settings ---- */
   const handleSaveSettings = useCallback(async () => {
-    if (!selected || !selected.config) return;
+    if (!selected || !selected.config || !canSave) return;
     setSaving(true);
     setSaveError(null);
     setSaveSuccess(null);
@@ -163,6 +211,9 @@ const ManageDhcpTab: FC<ManageDhcpTabProps> = ({ inventory, vmis, rawConfigMaps 
             path: '/spec/template/metadata/annotations/oct-dhcp~1restart-trigger',
             value: new Date().toISOString(),
           },
+          // Servers created by earlier releases mount an API token dnsmasq never
+          // uses; the restart above applies this at no extra cost.
+          { op: 'add', path: '/spec/template/spec/automountServiceAccountToken', value: false },
         ],
       });
 
@@ -175,7 +226,7 @@ const ManageDhcpTab: FC<ManageDhcpTabProps> = ({ inventory, vmis, rawConfigMaps 
     } finally {
       setSaving(false);
     }
-  }, [selected, editPoolStart, editPoolEnd, editGateway, editDns, editLeaseTime, editReservations, rawConfigMaps, t]);
+  }, [selected, canSave, editPoolStart, editPoolEnd, editGateway, editDns, editLeaseTime, editReservations, rawConfigMaps, t]);
 
   /* ---- delete server ---- */
   const handleDelete = useCallback(async () => {
@@ -184,119 +235,9 @@ const ManageDhcpTab: FC<ManageDhcpTabProps> = ({ inventory, vmis, rawConfigMaps 
     setDeleteError(null);
 
     try {
-      dashboardLogger.info(LOG_ACTION, 'Deleting Deployment', `${deleteTarget.namespace}/${deleteTarget.deploymentName}`);
-      await k8sDelete({
-        model: DeploymentModel,
-        resource: {
-          apiVersion: 'apps/v1',
-          kind: 'Deployment',
-          metadata: { name: deleteTarget.deploymentName, namespace: deleteTarget.namespace },
-        },
-      });
-
-      dashboardLogger.info(LOG_ACTION, 'Deleting ConfigMap', `${deleteTarget.namespace}/${deleteTarget.configMapName}`);
-      await k8sDelete({
-        model: ConfigMapModel,
-        resource: {
-          apiVersion: 'v1',
-          kind: 'ConfigMap',
-          metadata: { name: deleteTarget.configMapName, namespace: deleteTarget.namespace },
-        },
-      });
-
-      const ignoreMissing = (e: unknown, what: string) => {
-        const m = getK8sErrorMessage(e);
-        if (!m.includes('not found') && !m.includes('404')) throw e;
-        dashboardLogger.info(LOG_ACTION, `${what} already absent`);
-      };
-      const rbName = dhcpRoleBindingName(deleteTarget.name);
-      dashboardLogger.info(LOG_ACTION, 'Deleting RoleBinding', `${deleteTarget.namespace}/${rbName}`);
-      try {
-        await k8sDelete({
-          model: RoleBindingModel,
-          resource: {
-            apiVersion: 'rbac.authorization.k8s.io/v1',
-            kind: 'RoleBinding',
-            metadata: { name: rbName, namespace: deleteTarget.namespace },
-          },
-        });
-      } catch (rbErr) {
-        ignoreMissing(rbErr, `RoleBinding ${rbName}`);
-      }
-
-      // Releases up to 1.1.x used a ClusterRoleBinding per server.
-      const crbName = dhcpClusterRoleBindingName(deleteTarget.name, deleteTarget.namespace);
-      dashboardLogger.info(LOG_ACTION, 'Deleting ClusterRoleBinding', crbName);
-      try {
-        await k8sDelete({
-          model: ClusterRoleBindingModel,
-          resource: {
-            apiVersion: 'rbac.authorization.k8s.io/v1',
-            kind: 'ClusterRoleBinding',
-            metadata: { name: crbName },
-          },
-        });
-      } catch (crbErr) {
-        const crbMsg = getK8sErrorMessage(crbErr);
-        if (!crbMsg.includes('not found') && !crbMsg.includes('404')) {
-          throw crbErr;
-        }
-        dashboardLogger.info(LOG_ACTION, 'ClusterRoleBinding already absent', crbName);
-      }
-
-      const saName = dhcpServiceAccountName(deleteTarget.name);
-      dashboardLogger.info(LOG_ACTION, 'Deleting ServiceAccount', `${deleteTarget.namespace}/${saName}`);
-      try {
-        await k8sDelete({
-          model: ServiceAccountModel,
-          resource: {
-            apiVersion: 'v1',
-            kind: 'ServiceAccount',
-            metadata: { name: saName, namespace: deleteTarget.namespace },
-          },
-        });
-      } catch (saErr) {
-        const saMsg = getK8sErrorMessage(saErr);
-        if (!saMsg.includes('not found') && !saMsg.includes('404')) {
-          throw saErr;
-        }
-        dashboardLogger.info(LOG_ACTION, 'ServiceAccount already absent', saName);
-      }
-
-      // The last DHCP server is gone: remove the SCC and the ClusterRole that grants
-      // its use, so no privileged-capability SCC stays on the cluster. Best effort: the
-      // server itself is already deleted, so a user who may not list Deployments in
-      // every namespace (or delete the SCC) gets a logged warning, not a failed delete.
-      try {
-        const remaining = await k8sListItems<K8sResourceCommon>({
-          model: DeploymentModel,
-          queryParams: { labelSelector: { matchLabels: { 'app.kubernetes.io/managed-by': 'oct-network-dhcp' } } },
-        });
-        if (remaining.length === 0) {
-          dashboardLogger.info(LOG_ACTION, 'Last DHCP server deleted: removing SCC and ClusterRole', DHCP_SCC);
-          try {
-            await k8sDelete({
-              model: ClusterRoleModel,
-              resource: { apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRole', metadata: { name: DHCP_SCC_CLUSTERROLE } },
-            });
-          } catch (e) {
-            ignoreMissing(e, `ClusterRole ${DHCP_SCC_CLUSTERROLE}`);
-          }
-          try {
-            await k8sDelete({
-              model: SecurityContextConstraintsModel,
-              resource: { apiVersion: 'security.openshift.io/v1', kind: 'SecurityContextConstraints', metadata: { name: DHCP_SCC } },
-            });
-          } catch (e) {
-            ignoreMissing(e, `SCC ${DHCP_SCC}`);
-          }
-        }
-      } catch (cleanupErr) {
-        dashboardLogger.warn(LOG_ACTION, 'Server deleted; could not check for other DHCP servers or remove the shared SCC (a cluster admin can delete it when no server uses it)', getK8sErrorMessage(cleanupErr));
-      }
-
-      dashboardLogger.info(LOG_ACTION, 'Delete succeeded', deleteTarget.name);
-      if (selectedServer === deleteTarget.name) {
+      await deleteDhcpServer(deleteTarget);
+      dashboardLogger.info(LOG_ACTION, 'Delete succeeded', serverKey(deleteTarget));
+      if (selectedServer === serverKey(deleteTarget)) {
         setSelectedServer(null);
       }
       setDeleteTarget(null);
@@ -316,22 +257,31 @@ const ManageDhcpTab: FC<ManageDhcpTabProps> = ({ inventory, vmis, rawConfigMaps 
 
   const addReservationFromVm = useCallback(
     (vm: { vmName: string; mac: string; ip?: string }) => {
+      setAddVmOpen(false);
+      if (!vm.ip || !isIpv4(vm.ip)) {
+        // No IPv4 address reported for the VM: ask for one instead of writing an
+        // empty dhcp-host field.
+        setManualMac(vm.mac);
+        setManualIp('');
+        setManualHostname(vm.vmName);
+        setAddManualOpen(true);
+        return;
+      }
       setEditReservations((prev) => [
         ...prev,
         {
           mac: vm.mac,
-          ip: vm.ip || '',
+          ip: vm.ip as string,
           hostname: vm.vmName,
           source: 'vm' as const,
         },
       ]);
-      setAddVmOpen(false);
     },
     [],
   );
 
   const addManualReservation = useCallback(() => {
-    if (!manualMac || !manualIp) return;
+    if (!manualMac || !manualIp || hasErrors(manualErrors)) return;
     setEditReservations((prev) => [
       ...prev,
       {
@@ -345,7 +295,7 @@ const ManageDhcpTab: FC<ManageDhcpTabProps> = ({ inventory, vmis, rawConfigMaps 
     setManualIp('');
     setManualHostname('');
     setAddManualOpen(false);
-  }, [manualMac, manualIp, manualHostname]);
+  }, [manualMac, manualIp, manualHostname, manualErrors]);
 
   return (
     <Stack hasGutter>
@@ -356,16 +306,31 @@ const ManageDhcpTab: FC<ManageDhcpTabProps> = ({ inventory, vmis, rawConfigMaps 
             <Title headingLevel="h3">{t('DHCP Servers')}</Title>
           </CardTitle>
           <CardBody>
-            {inventory.length === 0 ? (
-              <EmptyState
-                titleText={t('No DHCP servers found')}
-                icon={NetworkIcon}
-                headingLevel="h4"
+            {(depError || cmError || podError) && (
+              <Alert
+                variant="warning"
+                isInline
+                title={depError ? t('Server list unavailable: {{reason}}', { reason: getK8sErrorMessage(depError) }) : t('Server details may be incomplete')}
+                className="netdhcp-list-alert"
               >
-                <EmptyStateBody>
-                  {t('No DHCP servers managed by this tool were found. Create one in the Create tab.')}
-                </EmptyStateBody>
-              </EmptyState>
+                {depError && t('Running servers cannot be told from leftovers, so Save and Delete are off.')}{' '}
+                {cmError && t('Settings are missing: {{reason}}', { reason: getK8sErrorMessage(cmError) })}{' '}
+                {podError && t('Pod state is unknown: {{reason}}', { reason: getK8sErrorMessage(podError) })}
+              </Alert>
+            )}
+            {inventory.length === 0 ? (
+              // Without the server list, "none found" would be a guess: the alert above explains.
+              !listUnavailable && (
+                <EmptyState
+                  titleText={t('No DHCP servers found')}
+                  icon={NetworkIcon}
+                  headingLevel="h4"
+                >
+                  <EmptyStateBody>
+                    {t('No DHCP servers managed by this tool were found. Create one in the Create tab.')}
+                  </EmptyStateBody>
+                </EmptyState>
+              )
             ) : (
               <div className="netdhcp-table-wrap">
                 <Table aria-label={t('DHCP Servers')} variant="compact">
@@ -387,7 +352,7 @@ const ManageDhcpTab: FC<ManageDhcpTabProps> = ({ inventory, vmis, rawConfigMaps 
                         key={`${item.namespace}/${item.name}`}
                         isSelectable
                         isClickable
-                        isRowSelected={selectedServer === item.name}
+                        isRowSelected={selectedServer === serverKey(item)}
                         onRowClick={() => selectServer(item)}
                       >
                         <Td dataLabel={t('Name')}>{item.name}</Td>
@@ -403,7 +368,9 @@ const ManageDhcpTab: FC<ManageDhcpTabProps> = ({ inventory, vmis, rawConfigMaps 
                         <Td dataLabel={t('Gateway')}>
                           {item.config?.gateway || '—'}
                         </Td>
-                        <Td dataLabel={t('Status')}>{item.podStatus}</Td>
+                        <Td dataLabel={t('Status')}>
+                          {item.incomplete ? t('Incomplete: no Deployment') : item.podStatus}
+                        </Td>
                         <Td dataLabel={t('Reservations')}>
                           {item.config ? String(item.config.reservations.length) : '0'}
                         </Td>
@@ -415,6 +382,7 @@ const ManageDhcpTab: FC<ManageDhcpTabProps> = ({ inventory, vmis, rawConfigMaps 
                               e.stopPropagation();
                               setDeleteTarget(item);
                             }}
+                            isDisabled={listUnavailable}
                             icon={<TrashIcon />}
                           />
                         </Td>
@@ -443,42 +411,66 @@ const ManageDhcpTab: FC<ManageDhcpTabProps> = ({ inventory, vmis, rawConfigMaps 
                   </CardTitle>
                   <CardBody>
                     <Form>
+                      {selected.incomplete && (
+                        <Alert variant="warning" isInline title={t('This server is incomplete')}>
+                          {t('Its Deployment is missing: a create or delete did not finish. Delete the server to remove what is left, or create it again with the same name and namespace.')}
+                        </Alert>
+                      )}
+                      <FormGroup label={t('Server IP')} fieldId="netdhcp-edit-server-ip">
+                        <TextInput
+                          id="netdhcp-edit-server-ip"
+                          value={serverIp ? `${serverIp}/${prefix}` : '—'}
+                          readOnlyVariant="default"
+                          validated={settingsErrors.serverIp || settingsErrors.prefix ? 'error' : 'default'}
+                        />
+                        {fieldError(settingsErrors.serverIp || settingsErrors.prefix)}
+                      </FormGroup>
                       <div className="netdhcp-inline-fields">
                         <FormGroup label={t('Pool Start')} fieldId="netdhcp-edit-pool-start">
                           <TextInput
                             id="netdhcp-edit-pool-start"
                             value={editPoolStart}
-                            onChange={(_e, v) => setEditPoolStart(v)}
+                            onChange={(_e, v) => setEditPoolStart(v.trim())}
+                            validated={validated(settingsErrors.poolStart, settingsWarnings.poolStart)}
                           />
+                          {fieldError(settingsErrors.poolStart, settingsWarnings.poolStart)}
                         </FormGroup>
                         <FormGroup label={t('Pool End')} fieldId="netdhcp-edit-pool-end">
                           <TextInput
                             id="netdhcp-edit-pool-end"
                             value={editPoolEnd}
-                            onChange={(_e, v) => setEditPoolEnd(v)}
+                            onChange={(_e, v) => setEditPoolEnd(v.trim())}
+                            validated={settingsErrors.poolEnd ? 'error' : 'default'}
                           />
+                          {fieldError(settingsErrors.poolEnd)}
                         </FormGroup>
                       </div>
                       <FormGroup label={t('Gateway')} fieldId="netdhcp-edit-gateway">
                         <TextInput
                           id="netdhcp-edit-gateway"
                           value={editGateway}
-                          onChange={(_e, v) => setEditGateway(v)}
+                          onChange={(_e, v) => setEditGateway(v.trim())}
+                          validated={validated(settingsErrors.gateway, settingsWarnings.gateway)}
                         />
+                        {fieldError(settingsErrors.gateway, settingsWarnings.gateway)}
                       </FormGroup>
                       <FormGroup label={t('DNS Servers')} fieldId="netdhcp-edit-dns">
                         <TextInput
                           id="netdhcp-edit-dns"
                           value={editDns}
                           onChange={(_e, v) => setEditDns(v)}
+                          validated={settingsErrors.dnsServers ? 'error' : 'default'}
                         />
+                        {fieldError(settingsErrors.dnsServers)}
                       </FormGroup>
                       <FormGroup label={t('Lease Time')} fieldId="netdhcp-edit-lease">
                         <TextInput
                           id="netdhcp-edit-lease"
                           value={editLeaseTime}
-                          onChange={(_e, v) => setEditLeaseTime(v)}
+                          onChange={(_e, v) => setEditLeaseTime(v.trim())}
+                          validated={settingsErrors.leaseTime ? 'error' : 'default'}
                         />
+                        {fieldError(settingsErrors.leaseTime)}
                       </FormGroup>
                     </Form>
                   </CardBody>
@@ -510,9 +502,18 @@ const ManageDhcpTab: FC<ManageDhcpTabProps> = ({ inventory, vmis, rawConfigMaps 
                             <Tbody>
                               {editReservations.map((res, idx) => (
                                 <Tr key={`${res.mac}-${idx}`}>
-                                  <Td dataLabel={t('MAC')}>{res.mac}</Td>
-                                  <Td dataLabel={t('IP')}>{res.ip}</Td>
-                                  <Td dataLabel={t('Hostname')}>{res.hostname || '—'}</Td>
+                                  <Td dataLabel={t('MAC')}>
+                                    {res.mac}
+                                    {errorText(reservationErrors[idx]?.mac)}
+                                  </Td>
+                                  <Td dataLabel={t('IP')}>
+                                    {res.ip || '—'}
+                                    {errorText(reservationErrors[idx]?.ip)}
+                                  </Td>
+                                  <Td dataLabel={t('Hostname')}>
+                                    {res.hostname || '—'}
+                                    {errorText(reservationErrors[idx]?.hostname)}
+                                  </Td>
                                   <Td dataLabel={t('Source')}>{res.source || 'manual'}</Td>
                                   <Td isActionCell>
                                     <Button
@@ -560,7 +561,7 @@ const ManageDhcpTab: FC<ManageDhcpTabProps> = ({ inventory, vmis, rawConfigMaps 
                     <Button
                       variant="primary"
                       onClick={handleSaveSettings}
-                      isDisabled={saving}
+                      isDisabled={saving || !canSave}
                       isLoading={saving}
                     >
                       {saving ? t('Saving...') : t('Save')}
@@ -568,6 +569,7 @@ const ManageDhcpTab: FC<ManageDhcpTabProps> = ({ inventory, vmis, rawConfigMaps 
                     <Button
                       variant="danger"
                       onClick={() => setDeleteTarget(selected)}
+                      isDisabled={listUnavailable}
                     >
                       {t('Delete Server')}
                     </Button>
@@ -637,7 +639,7 @@ const ManageDhcpTab: FC<ManageDhcpTabProps> = ({ inventory, vmis, rawConfigMaps 
       {/* Add Manual Modal */}
       <Modal
         isOpen={addManualOpen}
-        onClose={() => setAddManualOpen(false)}
+        onClose={closeManual}
         variant="small"
         aria-labelledby="netdhcp-add-manual-title"
       >
@@ -648,25 +650,31 @@ const ManageDhcpTab: FC<ManageDhcpTabProps> = ({ inventory, vmis, rawConfigMaps 
               <TextInput
                 id="netdhcp-manual-mac"
                 value={manualMac}
-                onChange={(_e, v) => setManualMac(v)}
+                onChange={(_e, v) => setManualMac(v.trim())}
                 placeholder="aa:bb:cc:dd:ee:ff"
+                validated={manualMac && manualErrors.mac ? 'error' : 'default'}
               />
+              {manualError(manualMac, manualErrors.mac)}
             </FormGroup>
             <FormGroup label={t('IP Address')} fieldId="netdhcp-manual-ip" isRequired>
               <TextInput
                 id="netdhcp-manual-ip"
                 value={manualIp}
-                onChange={(_e, v) => setManualIp(v)}
-                placeholder="10.211.0.50"
+                onChange={(_e, v) => setManualIp(v.trim())}
+                placeholder="192.0.2.50"
+                validated={manualIp && manualErrors.ip ? 'error' : 'default'}
               />
+              {manualError(manualIp, manualErrors.ip)}
             </FormGroup>
             <FormGroup label={t('Hostname')} fieldId="netdhcp-manual-hostname">
               <TextInput
                 id="netdhcp-manual-hostname"
                 value={manualHostname}
-                onChange={(_e, v) => setManualHostname(v)}
+                onChange={(_e, v) => setManualHostname(v.trim())}
                 placeholder="my-host"
+                validated={manualHostname && manualErrors.hostname ? 'error' : 'default'}
               />
+              {manualError(manualHostname, manualErrors.hostname)}
             </FormGroup>
           </Form>
         </ModalBody>
@@ -674,11 +682,11 @@ const ManageDhcpTab: FC<ManageDhcpTabProps> = ({ inventory, vmis, rawConfigMaps 
           <Button
             variant="primary"
             onClick={addManualReservation}
-            isDisabled={!manualMac || !manualIp}
+            isDisabled={hasErrors(manualErrors)}
           >
             {t('Add')}
           </Button>
-          <Button variant="link" onClick={() => setAddManualOpen(false)}>
+          <Button variant="link" onClick={closeManual}>
             {t('Cancel')}
           </Button>
         </ModalFooter>
@@ -700,7 +708,7 @@ const ManageDhcpTab: FC<ManageDhcpTabProps> = ({ inventory, vmis, rawConfigMaps 
           {deleteTarget && (
             <Stack hasGutter>
               <StackItem>
-                {t('Delete DHCP server {{name}} in {{namespace}}? This will remove the Deployment, ConfigMap, and the anyuid SCC ClusterRoleBinding.', {
+                {t('Delete DHCP server {{name}} in {{namespace}}? This removes its Deployment, ConfigMap, ServiceAccount and RoleBinding. Objects that are already gone are skipped, so a delete that stopped halfway can be run again.', {
                   name: deleteTarget.name,
                   namespace: deleteTarget.namespace,
                 })}
@@ -719,7 +727,7 @@ const ManageDhcpTab: FC<ManageDhcpTabProps> = ({ inventory, vmis, rawConfigMaps 
           <Button
             variant="danger"
             onClick={handleDelete}
-            isDisabled={deleting}
+            isDisabled={deleting || listUnavailable}
             isLoading={deleting}
           >
             {deleting ? t('Deleting...') : t('Delete')}

@@ -82,6 +82,8 @@ export type DhcpServerInventoryItem = {
   podStatus: string;
   deploymentName: string;
   configMapName: string;
+  /** Only a ConfigMap is left (a create or delete did not finish): no Deployment. */
+  incomplete?: boolean;
 };
 
 /* ------------------------------------------------------------------ */
@@ -101,11 +103,15 @@ const DHCP_SERVER_IMAGE = 'quay.io/openshift-community-tools/oct-network-dhcp-se
 
 const IPV4 = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
 
-function ipToNum(ip: string): number {
+export function isIpv4(ip: string): boolean {
+  return IPV4.test(ip);
+}
+
+export function ipToNum(ip: string): number {
   return ip.split('.').reduce((acc, octet) => (acc << 8) + parseInt(octet, 10), 0) >>> 0;
 }
 
-function numToIp(num: number): string {
+export function numToIp(num: number): string {
   return [
     (num >>> 24) & 0xff,
     (num >>> 16) & 0xff,
@@ -147,24 +153,34 @@ export function suggestPool(serverIp: string, netmask: string): { start: string;
   const broadcast = (network | (~maskNum >>> 0)) >>> 0;
   const hostCount = broadcast - network - 1;
 
+  // No room for a pool next to the server (/31, /32): suggest none.
   if (hostCount < 2) {
-    return { start: serverIp, end: serverIp };
+    return { start: '', end: '' };
   }
 
   const startNum = network + 10;
   const endNum = broadcast - 1;
+  let start = startNum <= broadcast ? Math.min(startNum, endNum) : network + 2;
+  let end = endNum;
 
-  return {
-    start: startNum <= broadcast ? numToIp(Math.min(startNum, endNum)) : numToIp(network + 2),
-    end: numToIp(endNum),
-  };
+  // Keep the server's own address out of the pool: use the larger side of it.
+  if (ipNum >= start && ipNum <= end) {
+    const below = ipNum - start;
+    const above = end - ipNum;
+    if (above >= below && above > 0) start = ipNum + 1;
+    else if (below > 0) end = ipNum - 1;
+    // The pool was only the server's own address (a /30 with the server at .2).
+    else return { start: '', end: '' };
+  }
+
+  return { start: numToIp(start), end: numToIp(end) };
 }
 
-export function suggestGateway(serverIp: string): string {
-  if (!IPV4.test(serverIp)) return '';
-  const parts = serverIp.split('.');
-  parts[3] = '1';
-  return parts.join('.');
+/** The first host address of the server's subnet, unless that is the server itself. */
+export function suggestGateway(serverIp: string, netmask = '255.255.255.0'): string {
+  if (!IPV4.test(serverIp) || !IPV4.test(netmask)) return '';
+  const gateway = numToIp(((ipToNum(serverIp) & ipToNum(netmask)) >>> 0) + 1);
+  return gateway === serverIp ? '' : gateway;
 }
 
 /* ------------------------------------------------------------------ */
@@ -175,6 +191,9 @@ export function generateDnsmasqConf(config: DhcpServerConfig): string {
   const lines: string[] = [];
   lines.push('interface=net1');
   lines.push('bind-interfaces');
+  // DHCP only: no DNS service. Clients get the DNS servers below directly
+  // (option 6), and an empty list sends no DNS option instead of this pod's address.
+  lines.push('port=0');
   lines.push(`dhcp-range=${config.poolStart},${config.poolEnd},${config.netmask},${config.leaseTime}`);
 
   if (config.gateway) {
@@ -192,11 +211,6 @@ export function generateDnsmasqConf(config: DhcpServerConfig): string {
   }
 
   lines.push('dhcp-leasefile=/var/lib/dnsmasq/dnsmasq.leases');
-  lines.push('no-resolv');
-
-  for (const dns of config.dnsServers) {
-    lines.push(`server=${dns}`);
-  }
 
   return lines.join('\n') + '\n';
 }
@@ -391,7 +405,7 @@ export function buildDhcpSccRoleBinding(opts: {
 }): Record<string, unknown> {
   const saName = dhcpServiceAccountName(opts.name);
   // A RoleBinding in the server's namespace: the SCC can only be used by pods there.
-  // (Releases up to 1.1.x created a ClusterRoleBinding; delete removes both.)
+  // (Releases up to 1.0.6 created a ClusterRoleBinding; the page replaces those on load.)
   return {
     apiVersion: 'rbac.authorization.k8s.io/v1',
     kind: 'RoleBinding',
@@ -416,6 +430,125 @@ export function buildDhcpSccRoleBinding(opts: {
       },
     ],
   };
+}
+
+/* ------------------------------------------------------------------ */
+/*  Upgrades from earlier releases                                     */
+/* ------------------------------------------------------------------ */
+
+type Json = unknown;
+
+/** Compare SCC field values: string lists in any order, object keys in any order, missing equals null. */
+function sameValue(a: Json, b: Json): boolean {
+  const norm = (v: Json): Json => {
+    if (v === undefined || v === null) return null;
+    if (Array.isArray(v)) return v.every((x) => typeof x === 'string') ? [...v].sort() : v.map(norm);
+    if (typeof v === 'object') {
+      const o = v as Record<string, Json>;
+      return Object.keys(o).sort().map((k) => [k, norm(o[k])]);
+    }
+    return v;
+  };
+  return JSON.stringify(norm(a)) === JSON.stringify(norm(b));
+}
+
+/**
+ * JSON patch that brings an existing oct-dhcp-netraw SCC to the current definition
+ * (releases up to 1.0.6 allowed privilege escalation, any UID and PVC volumes, and
+ * had no communitytools.io/extension label). Empty when it is already current.
+ * `users` and `groups` are left alone: they are grants an admin may have added.
+ */
+export function dhcpSccPatch(current: {
+  metadata?: { labels?: Record<string, string> };
+  [field: string]: Json;
+}): Array<{ op: 'add'; path: string; value: Json }> {
+  const want = buildDhcpScc();
+  const ops: Array<{ op: 'add'; path: string; value: Json }> = [];
+  for (const [field, value] of Object.entries(want)) {
+    if (['apiVersion', 'kind', 'metadata', 'users', 'groups'].includes(field)) continue;
+    if (!sameValue(current[field], value)) ops.push({ op: 'add', path: `/${field}`, value });
+  }
+  const wantLabels = (want.metadata as { labels: Record<string, string> }).labels;
+  const labels = current.metadata?.labels || {};
+  if (Object.entries(wantLabels).some(([k, v]) => labels[k] !== v)) {
+    ops.push({ op: 'add', path: '/metadata/labels', value: { ...labels, ...wantLabels } });
+  }
+  return ops;
+}
+
+type PodSpecLike = {
+  hostNetwork?: boolean;
+  hostPID?: boolean;
+  hostIPC?: boolean;
+  securityContext?: { runAsUser?: number; runAsNonRoot?: boolean; seccompProfile?: { type?: string } };
+  volumes?: Array<Record<string, unknown> & { name: string }>;
+  containers?: ContainerLike[];
+  initContainers?: ContainerLike[];
+};
+
+type ContainerLike = {
+  name: string;
+  ports?: Array<{ hostPort?: number }>;
+  securityContext?: {
+    privileged?: boolean;
+    allowPrivilegeEscalation?: boolean;
+    runAsUser?: number;
+    runAsNonRoot?: boolean;
+    seccompProfile?: { type?: string };
+    capabilities?: { add?: string[] };
+  };
+};
+
+/**
+ * Why a pod spec would not be admitted by the current oct-dhcp-netraw SCC (empty
+ * when it would). Unset fields are fine: the SCC fills in UID 0, no privilege
+ * escalation and the runtime/default seccomp profile.
+ */
+export function dhcpSccProblems(spec: PodSpecLike | undefined): string[] {
+  const scc = buildDhcpScc() as { allowedCapabilities: string[]; volumes: string[] };
+  const problems: string[] = [];
+  if (!spec) return problems;
+  if (spec.hostNetwork) problems.push('hostNetwork');
+  if (spec.hostPID) problems.push('hostPID');
+  if (spec.hostIPC) problems.push('hostIPC');
+  for (const vol of spec.volumes || []) {
+    const type = Object.keys(vol).find((k) => k !== 'name');
+    if (type && !scc.volumes.includes(type)) problems.push(`volume ${vol.name} (${type})`);
+  }
+  const pod = spec.securityContext || {};
+  for (const c of [...(spec.initContainers || []), ...(spec.containers || [])]) {
+    const sc = c.securityContext || {};
+    if (sc.privileged) problems.push(`${c.name}: privileged`);
+    if (sc.allowPrivilegeEscalation === true) problems.push(`${c.name}: allowPrivilegeEscalation`);
+    const uid = sc.runAsUser ?? pod.runAsUser;
+    if (uid !== undefined && uid !== 0) problems.push(`${c.name}: runAsUser ${uid}`);
+    if (sc.runAsNonRoot ?? pod.runAsNonRoot) problems.push(`${c.name}: runAsNonRoot`);
+    const seccomp = sc.seccompProfile?.type ?? pod.seccompProfile?.type;
+    if (seccomp && seccomp !== 'RuntimeDefault') problems.push(`${c.name}: seccomp ${seccomp}`);
+    for (const cap of sc.capabilities?.add || []) {
+      if (!scc.allowedCapabilities.includes(cap)) problems.push(`${c.name}: capability ${cap}`);
+    }
+    if ((c.ports || []).some((p) => p.hostPort)) problems.push(`${c.name}: hostPort`);
+  }
+  return problems;
+}
+
+/**
+ * Releases up to 1.0.6 bound each server's ServiceAccount with a ClusterRoleBinding
+ * (1.0.2: to anyuid). Returns the server it belongs to, or null when the binding is
+ * not one of those.
+ */
+export function legacyCrbServer(crb: {
+  metadata: { labels?: Record<string, string> };
+  roleRef?: { kind?: string; name?: string };
+  subjects?: Array<{ kind?: string; name?: string; namespace?: string }>;
+}): { name: string; namespace: string } | null {
+  if (crb.metadata.labels?.['app.kubernetes.io/managed-by'] !== MANAGED_BY) return null;
+  if (crb.roleRef?.kind !== 'ClusterRole') return null;
+  if (![DHCP_SCC_CLUSTERROLE, 'system:openshift:scc:anyuid'].includes(crb.roleRef.name || '')) return null;
+  const subject = crb.subjects?.length === 1 ? crb.subjects[0] : undefined;
+  if (subject?.kind !== 'ServiceAccount' || !subject.namespace || !subject.name?.startsWith('dhcp-')) return null;
+  return { name: subject.name.slice('dhcp-'.length), namespace: subject.namespace };
 }
 
 export function buildDhcpDeployment(opts: {
@@ -472,6 +605,8 @@ export function buildDhcpDeployment(opts: {
         },
         spec: {
           serviceAccountName: dhcpServiceAccountName(opts.name),
+          // dnsmasq never calls the Kubernetes API.
+          automountServiceAccountToken: false,
           containers: [
             {
               name: 'dnsmasq',
@@ -620,12 +755,51 @@ type PodLike = K8sBase & {
   };
 };
 
-type DeploymentLike = K8sBase;
+type DeploymentLike = K8sBase & {
+  spec?: {
+    template?: {
+      metadata?: { annotations?: Record<string, string> };
+      spec?: { containers?: Array<{ env?: Array<{ name: string; value?: string }> }> };
+    };
+  };
+};
+
+/** The server's static IP, from the Multus annotation (every release) or the SERVER_IP env. */
+export function serverIpFromDeployment(dep: DeploymentLike): string {
+  const template = dep.spec?.template;
+  try {
+    const nets = JSON.parse(template?.metadata?.annotations?.['k8s.v1.cni.cncf.io/networks'] || '[]');
+    const ip = Array.isArray(nets) ? String(nets[0]?.ips?.[0] || '').split('/')[0] : '';
+    if (IPV4.test(ip)) return ip;
+  } catch {
+    // fall through to the env
+  }
+  const env = template?.spec?.containers?.[0]?.env?.find((e) => e.name === 'SERVER_IP')?.value || '';
+  return IPV4.test(env) ? env : '';
+}
+
+/** Servers are identified by namespace and name: the suggested names repeat across namespaces. */
+export function serverKey(item: { namespace: string; name: string }): string {
+  return `${item.namespace}/${item.name}`;
+}
+
+export function findServer(
+  inventory: DhcpServerInventoryItem[],
+  key: string | null,
+): DhcpServerInventoryItem | undefined {
+  return key ? inventory.find((s) => serverKey(s) === key) : undefined;
+}
 
 export function listDhcpServers(
   deployments: DeploymentLike[],
   configMaps: K8sBase[],
   pods: PodLike[],
+  /**
+   * The Deployment or Pod list could not be read: a missing Deployment or pod
+   * then says nothing, so no server is called incomplete and pod state is
+   * 'Unknown' instead of 'No pods'.
+   */
+  unknown: { deployments?: boolean; pods?: boolean } = {},
 ): DhcpServerInventoryItem[] {
   const items: DhcpServerInventoryItem[] = [];
   const cmByKey = new Map<string, K8sBase>();
@@ -656,13 +830,15 @@ export function listDhcpServers(
     const podStatus =
       matchingPods.length > 0
         ? (matchingPods[0].status?.phase || 'Unknown')
-        : 'No pods';
+        : unknown.pods ? 'Unknown' : 'No pods';
 
     const cmName = dep.metadata.name;
     const cm = cmByKey.get(`${ns}/${cmName}`);
+    cmByKey.delete(`${ns}/${cmName}`);
     let config: DhcpServerConfig | null = null;
     if (cm?.data?.['dnsmasq.conf']) {
       config = parseDnsmasqConf(cm.data['dnsmasq.conf']);
+      config.serverIp = serverIpFromDeployment(dep);
     }
 
     items.push({
@@ -677,7 +853,25 @@ export function listDhcpServers(
     });
   }
 
-  items.sort((a, b) => a.name.localeCompare(b.name));
+  // A ConfigMap with no Deployment is what a failed create or delete leaves:
+  // list it so it can be deleted (or completed by creating the same name again).
+  for (const cm of Array.from(cmByKey.values())) {
+    const labels = cm.metadata.labels || {};
+    const conf = cm.data?.['dnsmasq.conf'];
+    items.push({
+      name: cm.metadata.name,
+      namespace: cm.metadata.namespace || '',
+      nadName: labels['oct-dhcp/nad-name'] || '',
+      nadNamespace: labels['oct-dhcp/nad-namespace'] || '',
+      config: conf ? parseDnsmasqConf(conf) : null,
+      podStatus: unknown.deployments ? 'Unknown' : 'No Deployment',
+      deploymentName: cm.metadata.name,
+      configMapName: cm.metadata.name,
+      incomplete: !unknown.deployments,
+    });
+  }
+
+  items.sort((a, b) => a.name.localeCompare(b.name) || a.namespace.localeCompare(b.namespace));
   return items;
 }
 
@@ -696,6 +890,57 @@ export function getK8sErrorMessage(err: unknown): string {
   return obj.json?.message || obj.message || String(err);
 }
 
+function errorCode(err: unknown): number | undefined {
+  const obj = err as { code?: number; json?: { code?: number } } | null;
+  return obj?.code ?? obj?.json?.code;
+}
+
+export function isNotFound(err: unknown): boolean {
+  if (errorCode(err) === 404) return true;
+  const m = getK8sErrorMessage(err);
+  return m.includes('not found') || m.includes('404');
+}
+
+export function isConflict(err: unknown): boolean {
+  return errorCode(err) === 409;
+}
+
+export function isForbidden(err: unknown): boolean {
+  if (errorCode(err) === 403) return true;
+  const m = getK8sErrorMessage(err).toLowerCase();
+  return m.includes('forbidden') || m.includes('cannot list resource');
+}
+
+/**
+ * Watches that failed, by name: `forbidden` for a 403 (the user may not list
+ * that resource across the cluster), `other` with the message otherwise.
+ */
+export function failedWatches(errors: Record<string, unknown>): {
+  forbidden: string[];
+  other: Array<{ name: string; message: string }>;
+} {
+  const failed = Object.entries(errors).filter(([, err]) => Boolean(err));
+  return {
+    forbidden: failed.filter(([, err]) => isForbidden(err)).map(([name]) => name),
+    other: failed
+      .filter(([, err]) => !isForbidden(err))
+      .map(([name, err]) => ({ name, message: getK8sErrorMessage(err) })),
+  };
+}
+
+/**
+ * Namespaces for the picker: the namespace list when it could be read, else
+ * the namespaces of the NADs the user can see.
+ */
+export function pickerNamespaces(
+  namespaces: NamespaceKind[] | undefined,
+  nads: NetworkAttachmentDefinitionKind[],
+): NamespaceKind[] {
+  if (namespaces) return namespaces;
+  const names = Array.from(new Set(nads.map((n) => n.metadata.namespace).filter(Boolean))).sort();
+  return names.map((name) => ({ metadata: { name } }));
+}
+
 /* ------------------------------------------------------------------ */
 /*  Name helpers                                                       */
 /* ------------------------------------------------------------------ */
@@ -706,5 +951,6 @@ export function suggestServerName(nadName: string): string {
     .replace(/[^a-z0-9-]/g, '-')
     .replace(/-+/g, '-')
     .replace(/^-|-$/g, '');
-  return `dhcp-${sanitized || 'server'}`.slice(0, 253);
+  // 63 characters: the name is also the app.kubernetes.io/instance label value.
+  return `dhcp-${sanitized || 'server'}`.slice(0, 63).replace(/-+$/, '');
 }
