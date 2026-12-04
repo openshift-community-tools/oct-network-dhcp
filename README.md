@@ -5,8 +5,8 @@
 Standalone OpenShift Console plugin that creates and manages dnsmasq DHCP servers on NAD VLAN networks. Deploys a dnsmasq container attached to the target network via Multus, with configurable DHCP pools, gateways, DNS servers, and static MAC reservations (including VM discovery from KubeVirt VirtualMachineInstances).
 
 - **Plugin ID:** `oct-network-dhcp`
-- **Version:** `1.2.0`
-- **Image:** `quay.io/openshift-community-tools/oct-network-dhcp:1.2.0-ocp4.22` and `:1.2.0-ocp4.21` (`<semver>-ocp<major.minor>`; always publish both minors)
+- **Version:** `1.3.0`
+- **Image:** `quay.io/openshift-community-tools/oct-network-dhcp:1.3.0-ocp4.22` and `:1.3.0-ocp4.21` (`<semver>-ocp<major.minor>`; always publish both minors)
 
 Validated on OpenShift **4.22** (PatternFly 6). Open from **Community Tools → Network** after the storefront (`oct-storefront`) and this plugin are enabled.
 
@@ -48,6 +48,11 @@ servers you enter are handed to clients directly; leave the field empty to send
 none.
 
 ## Upgrading from earlier releases
+
+**1.3.0** is the first release with its own install bundle, and needs storefront
+1.7.0 or later. The plugin pod now runs with a read-only root filesystem and no
+API token, and a NetworkPolicy lets only the console reach it, like the other
+network tools. The page and the DHCP servers are unchanged.
 
 When a cluster admin opens the page, it brings objects left by releases up to
 1.0.6 up to date, once per page load, and says what it changed:
