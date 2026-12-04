@@ -16,9 +16,6 @@ Directories, `package.json` `consolePlugin.name`, ConsolePlugin CR, image repos,
 | Storefront | `oct-storefront` | `oct-storefront` |
 | Bare Metal Hosts | `oct-baremetal` | `oct-baremetal` |
 | Network Bond | `oct-network-bond` | `oct-network-bond` |
-| Network VLAN | `oct-network-vlan` | `oct-network-vlan` |
-| Network Bridge | `oct-network-bridge` | `oct-network-bridge` |
-| Network DHCP | `oct-network-dhcp` | `oct-network-dhcp` |
 
 i18n: `locales/en/plugin__<plugin-id>.json`. Proxy: `/api/proxy/plugin/<plugin-id>/<alias>`.
 
@@ -27,7 +24,7 @@ i18n: `locales/en/plugin__<plugin-id>.json`. Proxy: `/api/proxy/plugin/<plugin-i
 Left-nav section is **Community Tools** (`id: community-tools`). Hubs: Compute, Storage, Network, Management. Extensions must not register that section.
 
 ```json
-{ "consolePlugin": { "name": "oct-network-dhcp" } }
+{ "consolePlugin": { "name": "oct-baremetal" } }
 ```
 
-Old IDs need a cluster reinstall. Do not `oc apply` unless asked.
+Do not `oc apply` unless asked. Do not rename an existing plugin ID (breaking install).
