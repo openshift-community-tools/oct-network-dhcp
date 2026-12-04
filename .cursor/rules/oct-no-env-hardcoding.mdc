@@ -23,10 +23,10 @@ OCT must run on **any** OpenShift cluster. Do not bake in values that exist only
 
 ## Allowed (product identity, not a lab)
 
-Plugin IDs and namespaces we own (`oct-network-dhcp`), README samples labeled as examples.
+Plugin IDs and namespaces we own (`oct-baremetal`), Metal3’s `openshift-machine-api`, README samples labeled as examples.
 
 ```
-// BAD — one lab's StorageClass; other clusters Pending / not found
+// BAD — one lab’s StorageClass; other clusters Pending / not found
 storageClass = "odf-storagecluster-ceph-fast-pool-rbd"
 
 // GOOD — cluster default, or the class chosen at Add

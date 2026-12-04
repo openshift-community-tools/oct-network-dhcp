@@ -4,6 +4,14 @@ This is **OpenShift Community Tools (OCT)**, a **community project**, not an off
 
 This repository is the **Network DHCP** ConsolePlugin: create and manage dnsmasq DHCP servers on NAD VLAN networks. It is **not** the OCT storefront. Catalog hubs live in `oct-storefront`. Network Bond lives in `oct-network-bond`. Network Bridge lives in `oct-network-bridge`. Network VLAN lives in `oct-network-vlan`. Bare Metal Hosts lives in `oct-baremetal`.
 
+## How this module fits OCT
+
+This repository is an OCT extension. Build and release it as the guide says: **[Building an OCT extension](https://github.com/openshift-community-tools/oct-storefront/blob/main/docs/extension-standard.md)** (oct-storefront `docs/extension-standard.md`). When this file and the guide disagree, the guide wins; fix this file. The exception: released identifiers on the do-not-break list below (routes, proxy aliases, ports, Service and ServiceAccount names) stay as they are, even where they differ from the guide's conventions.
+
+- **Shape:** plugin-only. The page does its work in the browser with the signed-in user's own permissions (console SDK); no backend, no companions. The DHCP servers are created at runtime by the page, with the user's credentials; they are not part of the install (their image is named in `src/utils/dhcp-server.ts`).
+- **Catalog entry:** oct-storefront `catalog/tools/oct-network-dhcp.yaml`. After editing it, run `python3 scripts/gen-catalog.py` there; `catalog/community.yaml` is generated from the tool files and never edited by hand.
+- **Current release model:** plugin-only rows (no manifest of their own). The storefront installs them from its bundled plugin manifest, `catalog/deploy/oct-network-dhcp.yaml` (`deploy/install.yaml` here is the same file), and sets the row's image on the plugin Deployment. A release is the two image tags, the `v<x.y.z>` tag and a catalog pull request with two rows ([guide, 3.7](https://github.com/openshift-community-tools/oct-storefront/blob/main/docs/extension-standard.md#37-release-images-bundle-tag-catalog-pull-request)); in that pull request also bump the plugin image in `catalog/deploy/oct-network-dhcp.yaml`, which `scripts/validate-catalog.sh` checks against the newest row. No storefront release is needed. A change to the manifests themselves (not only the image) changes that file, and reaches clusters only with a storefront release.
+
 ## Identifiers
 
 | | Value |
@@ -50,7 +58,7 @@ The plugin creates Deployments that reference a sidecar image with its own indep
 | --- | --- | --- |
 | `oct-network-dhcp-server` | **1.0.1** | `quay.io/openshift-community-tools/oct-network-dhcp-server` |
 
-The discovery-service/dnsmasq server version (`1.0.1`) is independent of the plugin version (`1.2.0`). After rebuilding either image, update the deploy YAML in the storefront, rebuild the storefront image, and run `scripts/validate-catalog.sh`. See `oct-release-checklist.mdc`.
+The dnsmasq server version (`1.0.1`) is independent of the plugin version (`1.2.0`). The server image is not in the install manifest: the page names it (`DHCP_SERVER_IMAGE` in `src/utils/dhcp-server.ts`) when it creates a server. A new server image therefore ships with a plugin release that bumps that constant, after the image is public; nothing changes in the storefront's `catalog/deploy/oct-network-dhcp.yaml` for it. Keep it public: Add has no pull secret, and neither do the servers.
 
 ## K8s resources watched/created
 
@@ -103,7 +111,7 @@ Never bake in lab networks, StorageClasses, hostnames, or similar. NADs, IPs, an
 
 ## Catalog tile
 
-Storefront `catalog/community.yaml`: `metadata.name: oct-network-dhcp`, `consolePlugin: oct-network-dhcp`, `spec.href: /community-tools/network/dhcp` (must match `console-extensions.json`), `spec.versions[]` with semver + `openshift` and a **public combined image tag that exists**.
+Storefront `catalog/tools/oct-network-dhcp.yaml` (run `scripts/gen-catalog.py` after editing it): `metadata.name: oct-network-dhcp`, `consolePlugin: oct-network-dhcp`, `spec.href: /community-tools/network/dhcp` (must match `console-extensions.json`), `spec.versions[]` with semver + `openshift` and a **public combined image tag that exists**.
 
 ## Add must go Ready
 
