@@ -22,9 +22,11 @@ spec:
       labels:
         app: oct-network-dhcp
     spec:
+      # Serves static files only; never calls the API.
+      automountServiceAccountToken: false
       containers:
         - name: plugin
-          image: quay.io/openshift-community-tools/oct-network-dhcp:1.2.0-ocp4.22
+          image: quay.io/openshift-community-tools/oct-network-dhcp:1.3.0-ocp4.22
           ports:
             - containerPort: 9443
               protocol: TCP
@@ -32,6 +34,10 @@ spec:
             - name: plugin-serving-cert
               readOnly: true
               mountPath: /var/serving-cert
+            - name: tmp
+              mountPath: /tmp
+            - name: nginx-cache
+              mountPath: /var/cache/nginx
           resources:
             requests:
               cpu: 10m
@@ -41,6 +47,7 @@ spec:
               memory: 128Mi
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             runAsNonRoot: true
             seccompProfile:
               type: RuntimeDefault
@@ -51,6 +58,11 @@ spec:
           secret:
             secretName: plugin-serving-cert
             defaultMode: 420
+        # nginx writes its PID file and temp directories here (read-only root filesystem).
+        - name: tmp
+          emptyDir: {}
+        - name: nginx-cache
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
@@ -83,3 +95,24 @@ spec:
       namespace: oct-network-dhcp
       port: 9443
       basePath: /
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: oct-network-dhcp
+  namespace: oct-network-dhcp
+  labels:
+    app.kubernetes.io/part-of: oct-network-dhcp
+spec:
+  # The console plugin's static files: only the console loads them.
+  podSelector:
+    matchLabels:
+      app: oct-network-dhcp
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openshift-console
+      ports:
+        - { protocol: TCP, port: 9443 }

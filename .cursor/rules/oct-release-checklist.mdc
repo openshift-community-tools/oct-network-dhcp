@@ -48,4 +48,8 @@ Work on a branch of your fork of oct-storefront, in the clone you rendered with 
 
 ## This module
 
-`oct-network-dhcp` is plugin-only and installs from the plugin manifest bundled in the storefront, `catalog/deploy/oct-network-dhcp.yaml`. In the catalog pull request, also bump the plugin image in that file (`scripts/validate-catalog.sh` checks it against the newest row). Steps 3 to 5 above (the bundle) don't apply: `deploy/install.yaml` here is a copy of that file, not a module bundle. No storefront release is needed. See "How this module fits OCT" in AGENTS.md.
+`oct-network-dhcp` is a module-owned release from 1.3.0 on: steps 3 to 6 above apply, with
+
+`<storefront>/scripts/render-module-bundle.sh --tool oct-network-dhcp --version <semver> deploy/install.yaml`
+
+The storefront's `catalog/deploy/oct-network-dhcp.yaml` is frozen at 1.2.0: never regenerate it or bump its image. See "Releasing" in AGENTS.md.
