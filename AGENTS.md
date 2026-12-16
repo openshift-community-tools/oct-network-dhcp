@@ -109,7 +109,7 @@ No PatternFly CSS imports. CSS prefix `netdhcp-`.
 
 ## No environment-specific hardcoding
 
-Never bake in lab networks, StorageClasses, hostnames, or similar. NADs, IPs, and DHCP configuration come from the user's form and live cluster state. See `.cursor/rules/oct-no-env-hardcoding.mdc`.
+Never bake in lab networks, StorageClasses, hostnames, or similar. NADs, IPs, and DHCP configuration come from the user's form and live cluster state. See the guide's rule ([8.6](https://github.com/openshift-community-tools/oct-storefront/blob/main/docs/extension-standard.md#86-no-environment-hardcoding)).
 
 ## Catalog tile
 

@@ -1,6 +1,6 @@
 # oct-network-dhcp — Implementation Phases
 
-- [x] Phase 1: Scaffold (package.json, webpack, Containerfile, nginx, console-extensions, deploy/, .cursor/rules, AGENTS.md, README)
+- [x] Phase 1: Scaffold (package.json, webpack, Containerfile, nginx, console-extensions, deploy/, AGENTS.md, README)
 - [x] Phase 2: K8s models (NAD, Namespace, Deployment, ConfigMap, VMI, Pod)
 - [x] Phase 3: Core logic (dnsmasq config generation, NAD parsing, VMI matching, inventory)
 - [x] Phase 4: Create DHCP tab UI (NAD picker, IP config, pool, gateway, DNS, name, review + create)
